@@ -1,6 +1,5 @@
-// pages/api/check.ts
 import type { NextApiRequest, NextApiResponse } from 'next'
-import fetch from 'node-fetch'
+import { chromium } from 'playwright'
 import * as cheerio from 'cheerio'
 
 interface RouteResult {
@@ -8,82 +7,150 @@ interface RouteResult {
   status: 'ok' | 'missing' | 'stale'
   localhostStatus?: number
   liveStatus?: number
+  redirectedTo?: string
 }
 
-// 🔁 Recursively crawl nested sitemaps
-async function fetchAllSitemapUrls(baseUrl: string, sitemapUrl: string, seen = new Set<string>()): Promise<string[]> {
-  if (seen.has(sitemapUrl)) return []
-  seen.add(sitemapUrl)
+// --- Smart Crawl ---
+export async function smartCrawl(baseUrl: string, maxDepth = 4, maxPages = 1000) {
+  const context = await chromium.launchPersistentContext('', {
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+  })
 
-  const urls: string[] = []
-  try {
-    const res = await fetch(sitemapUrl)
-    if (!res.ok) return urls
-    const xml = await res.text()
+  const page = await context.newPage()
+  const visited = new Set<string>()
+  const toVisit = new Set<string>(['/'])
+  const found: string[] = []
 
-    const locMatches = [...xml.matchAll(/<loc>(.*?)<\/loc>/g)]
-    for (const match of locMatches) {
-      const link = match[1]
-      if (link.endsWith('.xml')) {
-        const nestedUrls = await fetchAllSitemapUrls(baseUrl, link, seen)
-        urls.push(...nestedUrls)
-      } else {
+  while (toVisit.size && visited.size < maxPages) {
+    const [nextPath] = toVisit
+    toVisit.delete(nextPath)
+    visited.add(nextPath)
+
+    const url = new URL(nextPath, baseUrl).href
+    console.log('🌐 Visiting', url)
+
+    try {
+      const response = await page.goto(url, {
+        waitUntil: 'domcontentloaded',
+        timeout: 45000,
+      })
+
+      const status = response?.status() ?? 0
+
+      // ✅ Follow redirect manually (301/302)
+      if (status >= 300 && status < 400) {
+        const location = response?.headers()['location']
+        if (location) {
+          const redirectedTo = new URL(location, baseUrl).href
+          console.log(`↪️ Redirected: ${url} → ${redirectedTo}`)
+          try {
+            await page.goto(redirectedTo, { waitUntil: 'domcontentloaded', timeout: 20000 })
+          } catch (err) {
+            console.warn('⚠️ Redirect target failed', redirectedTo)
+          }
+        }
+      }
+
+      await page.waitForTimeout(1000)
+
+      const links = await page.$$eval('a,[data-href],[data-link]', (els) =>
+        els
+          .map(
+            (el) =>
+              el.getAttribute('href') ||
+              el.getAttribute('data-href') ||
+              el.getAttribute('data-link')
+          )
+          .filter(Boolean)
+      )
+
+      for (const link of links) {
         try {
-          const path = new URL(link, baseUrl).pathname
-          urls.push(path)
+          const u = new URL(link!, baseUrl)
+          if (!u.hostname.includes(new URL(baseUrl).hostname)) continue
+          const pathname = u.pathname
+          if (
+            !visited.has(pathname) &&
+            !pathname.match(/\.(jpg|jpeg|png|svg|js|css|pdf|webp|gif)$/) &&
+            !pathname.includes('#')
+          ) {
+            toVisit.add(pathname)
+            found.push(pathname)
+          }
+        } catch {}
+      }
+    } catch (err) {
+      console.warn('❌ Failed to visit', url, err instanceof Error ? err.message : err)
+      if (nextPath === '/') {
+        console.log('🔁 Falling back to static crawl of homepage HTML...')
+        try {
+          const res = await fetch(baseUrl)
+          const html = await res.text()
+          const $ = cheerio.load(html)
+          $('a[href^="/"]').each((_, el) => {
+            const href = $(el).attr('href')
+            if (href && !visited.has(href)) toVisit.add(href)
+          })
         } catch {}
       }
     }
-  } catch (err) {
-    console.error('Error fetching sitemap:', sitemapUrl, err)
   }
-  return Array.from(new Set(urls))
+
+  await context.close()
+  return Array.from(new Set(found))
 }
 
+// --- API Handler ---
 export default async function handler(req: NextApiRequest, res: NextApiResponse) {
   try {
     const { baseUrl, localBase } = req.body
     if (!baseUrl) return res.status(400).json({ error: 'Missing baseUrl' })
     const localHost = localBase || 'http://localhost:3000'
 
-    // 🌐 Recursively get all URLs
-    const sitemapUrls = await fetchAllSitemapUrls(baseUrl, `${baseUrl}/sitemap.xml`)
-    let urls = sitemapUrls
-
-    if (urls.length === 0) {
-      const resHome = await fetch(baseUrl)
-      const html = await resHome.text()
-      const $ = cheerio.load(html)
-      urls = Array.from(new Set($('a[href^="/"]').map((_, el) => $(el).attr('href')).get()))
-    }
-
-    urls = Array.from(new Set(urls)).filter(Boolean)
+    console.log('🕷️ Starting smart crawl for', baseUrl)
+    const urls = await smartCrawl(baseUrl, 4, 500)
 
     const results: RouteResult[] = []
+
     await Promise.all(
       urls.map(async (path) => {
         let localhostStatus = 0
         let liveStatus = 0
+        let redirectedTo: string | undefined
 
-        try {
-          const localRes = await fetch(`${localHost}${path}`)
-          localhostStatus = localRes.status
-        } catch {}
+        // ✅ helper for redirect-aware fetch
+        async function checkStatus(base: string) {
+          try {
+            const res = await fetch(`${base}${path}`, { redirect: 'manual' })
+            if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+              const redirected = new URL(res.headers.get('location')!, base).href
+              const follow = await fetch(redirected)
+              redirectedTo = redirected
+              return follow.status
+            }
+            return res.status
+          } catch {
+            return 0
+          }
+        }
 
-        try {
-          const liveRes = await fetch(`${baseUrl}${path}`)
-          liveStatus = liveRes.status
-        } catch {}
+        localhostStatus = await checkStatus(localHost)
+        liveStatus = await checkStatus(baseUrl)
 
         let status: RouteResult['status'] = 'ok'
         if (localhostStatus === 200) status = 'ok'
-        else if (liveStatus !== 200) status = 'stale' // doesn’t exist anywhere
-        else status = 'missing' // only missing locally
+        else if (liveStatus && liveStatus !== 200) status = 'stale'
+        else if (liveStatus === 0) status = 'missing'
+        else status = 'ok'
 
-        results.push({ url: path, status, localhostStatus, liveStatus })
+        results.push({ url: path, status, localhostStatus, liveStatus, redirectedTo })
       })
     )
 
+    // Group by top-level path
     const groups: Record<string, RouteResult[]> = {}
     for (const r of results) {
       const match = r.url.match(/^\/[^/]+\//)

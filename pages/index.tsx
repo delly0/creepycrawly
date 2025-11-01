@@ -25,10 +25,18 @@ export default function Home() {
     const res = await fetch('/api/check', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ baseUrl }),
+      body: JSON.stringify({ baseUrl, deepCrawl: true }),
     })
-    const data = await res.json()
-    setGroups(data.groups)
+
+    let data: any = {}
+    try {
+      data = await res.json()
+    } catch {
+      data = {}
+    }
+
+    // ✅ Ensure `groups` is always a valid object
+    setGroups(data?.groups || {})
     setLoading(false)
   }
 
@@ -145,14 +153,16 @@ export default function Home() {
         <div className="space-y-4 w-full max-w-3xl">
           {Object.entries(visibleGroups).map(([base, urls]) => {
             const okCount = urls.filter((u) => u.status === 'ok').length
+            const staleCount = urls.filter((u) => u.status === 'stale').length
+            const missingCount = urls.filter((u) => u.status === 'missing').length
             const totalCount = urls.length
-            const failedCount = totalCount - okCount
-            const color =
-              failedCount === 0
-                ? 'text-[#58744d]'
-                : failedCount < totalCount
-                ? 'text-[#9b7b59]'
-                : 'text-[#b94b3c]'
+
+            // 🟢 All OK → green
+            // 🟤 Some stale but no missing → stale color
+            // 🔴 Any missing → red
+            let color = 'text-[#58744d]'
+            if (missingCount > 0) color = 'text-[#b94b3c]'
+            else if (staleCount > 0) color = 'text-[#9b7b59]'
 
             return (
               <details
@@ -166,11 +176,11 @@ export default function Home() {
                   <span>{base}</span>
                   <span
                     className={`font-medium ${
-                      failedCount === 0
-                        ? 'text-[#58744d]'
-                        : failedCount < totalCount
-                        ? 'text-[#9b7b59]'
-                        : 'text-[#b94b3c]'
+                      missingCount > 0
+                        ? 'text-[#b94b3c]'      // red for missing
+                        : staleCount > 0
+                        ? 'text-[#9b7b59]'      // brown/stale for stale
+                        : 'text-[#58744d]'      // green for all ok
                     }`}
                   >
                     {okCount}/{totalCount}
